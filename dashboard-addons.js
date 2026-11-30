@@ -1305,6 +1305,9 @@ function sortFpReq(fid, col) {
         catch (e) { parent = { id: pid, url: parentRel.url, title: "", type: "" }; }
       }
       Object.assign(cr, { orig, f, parent, me, type: f["System.WorkItemType"] || "Requirement", tags: newTags(f["System.Tags"]) });
+      // Requested By is always carried over from the original requirement
+      const rbRef = await fieldRefFor("Requested By", f);
+      cr.requestedBy = rbRef ? { ref: rbRef, value: copyValue(f[rbRef]) } : null;
       renderCreateForm();
     } catch (e) {
       crSet("piatCrBody", `<div class="pcr-msg pcr-err">❌ Could not read requirement #${esc(origId)}: ${esc(e.message)}</div>`);
@@ -1331,6 +1334,7 @@ function sortFpReq(fid, col) {
       <dl class="pcr-kv">
         <dt>Type</dt><dd>${esc(cr.type)}</dd>
         <dt>Parent Feature</dt><dd>${cr.parent ? `#${esc(cr.parent.id)} ${esc(cr.parent.title)}` : '<span class="pcr-warn">The original has no parent Feature — the new requirement will have none</span>'}</dd>
+        <dt>Requested By</dt><dd>${cr.requestedBy && cr.requestedBy.value !== null ? `${esc(cr.requestedBy.value)} <span class="pcr-dim">(from #${esc(cr.origId)})</span>` : `<span class="pcr-warn">Not set on #${esc(cr.origId)}</span>`}</dd>
         <dt>Assigned To</dt><dd>${esc(cr.me.name || "(you)")}${cr.me.candidates[0] && cr.me.candidates[0] !== cr.me.name ? ` <span class="pcr-dim">(${esc(cr.me.candidates[0])})</span>` : ""}</dd>
         <dt>Tags</dt><dd>${cr.tags.map(t => `<span class="pcr-tag">${esc(t)}</span>`).join(" ")}</dd>
         <dt>Copied from</dt><dd>#${esc(cr.origId)} ${esc(f["System.Title"] || "")} — description${f["Microsoft.VSTS.Common.AcceptanceCriteria"] ? ", acceptance criteria" : ""} and tags</dd>
@@ -1388,6 +1392,7 @@ function sortFpReq(fid, col) {
     ];
     ["System.Description", "Microsoft.VSTS.Common.AcceptanceCriteria", "Microsoft.VSTS.Common.Priority", "Microsoft.VSTS.Common.ValueArea"]
       .forEach(k => { if (f[k] !== undefined && f[k] !== null && f[k] !== "") baseOps.push({ op: "add", path: "/fields/" + k, value: f[k] }); });
+    if (cr.requestedBy && cr.requestedBy.value !== null) baseOps.push({ op: "add", path: "/fields/" + cr.requestedBy.ref, value: cr.requestedBy.value });
     if (cr.parent) baseOps.push({ op: "add", path: "/relations/-", value: { rel: "System.LinkTypes.Hierarchy-Reverse", url: cr.parent.url } });
     cr.busy = true; go.disabled = true; go.textContent = "⏳ Creating…";
     const post = async ops => {
@@ -1415,7 +1420,7 @@ function sortFpReq(fid, col) {
           const req = requiredFieldFromError(e.message);
           if (!req) throw e;
           const ref = await fieldRefFor(req, f);
-          if (ref && extra[ref] !== undefined) throw e;
+          if (ref && (extra[ref] !== undefined || baseOps.some(o => o.path === "/fields/" + ref))) throw e;
           const v = ref ? copyValue(f[ref]) : null;
           if (v === null) throw new Error(`TFS requires "${req}", and the original requirement #${cr.origId} has no value for it to copy. Fill "${req}" on #${cr.origId} (or create the requirement manually).`);
           extra[ref] = v; copied.push(req);
