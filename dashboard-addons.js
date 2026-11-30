@@ -1218,6 +1218,32 @@ function sortFpReq(fid, col) {
     }
     return byName;
   }
+  // "TF401320: Rule Error for field Requested By. Error code: Required, InvalidEmpty." → "Requested By"
+  function requiredFieldFromError(msg) {
+    const m = String(msg || "").match(/Rule Error for field\s+(.+?)\.\s*Error code:\s*([^.]*)/i);
+    return m && /Required|InvalidEmpty/i.test(m[2]) ? m[1].trim() : null;
+  }
+  // Display name → reference name (e.g. "Requested By" → "Casepoint.TFS.CustomFields.RequestedBy")
+  let fieldNames = null;
+  async function fieldRefFor(display, origFields) {
+    const want = display.toLowerCase();
+    if (!fieldNames) {
+      try { const d = await tfsJson(`${tfsUrl}/_apis/wit/fields?api-version=5.0`); fieldNames = ((d && d.value) || []).map(x => ({ name: String(x.name || "").toLowerCase(), ref: x.referenceName })); }
+      catch (e) { fieldNames = []; }
+    }
+    const hit = fieldNames.find(x => x.name === want);
+    if (hit) return hit.ref;
+    // fallback: a field on the original whose reference name ends with the display name without spaces
+    const squash = want.replace(/[^a-z0-9]/g, "");
+    return Object.keys(origFields || {}).find(k => k.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "") === squash) || null;
+  }
+  // value from the original, in a form TFS accepts when writing it back
+  function copyValue(v) {
+    if (v === undefined || v === null || v === "") return null;
+    if (typeof v === "object") return v.uniqueName ? `${v.displayName || ""} <${v.uniqueName}>`.trim() : (v.displayName || null);
+    return v;
+  }
+
   async function findExisting(proj, areaPath, title) {
     const words = title.length > 120 ? title.slice(0, 120) : title;
     const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AreaPath] UNDER '${areaPath.replace(/'/g, "''")}' ` +
@@ -1374,18 +1400,33 @@ function sortFpReq(fid, col) {
       return d;
     };
     try {
-      // Assigned To: try each identity form until TFS accepts one
+      // Retry loop. TFS can reject the create for two fixable reasons:
+      //  • "Assigned To … unknown identity"  → try the next identity form
+      //  • "Rule Error for field X … Required / InvalidEmpty" → copy field X from the original requirement
       const ids = cr.me.candidates.length ? cr.me.candidates : [null];
-      let d = null, lastErr = null;
-      for (const who of ids) {
-        const ops = who ? baseOps.concat([{ op: "add", path: "/fields/System.AssignedTo", value: who }]) : baseOps;
-        try { d = await post(ops); cr.assigned = who; break; }
-        catch (e) { lastErr = e; if (!e.identity) throw e; }
+      let who = 0, d = null;
+      const extra = {}, copied = [];
+      for (let attempt = 0; attempt < 12 && !d; attempt++) {
+        const ops = baseOps.concat(Object.keys(extra).map(k => ({ op: "add", path: "/fields/" + k, value: extra[k] })));
+        if (ids[who]) ops.push({ op: "add", path: "/fields/System.AssignedTo", value: ids[who] });
+        try { d = await post(ops); cr.assigned = ids[who]; }
+        catch (e) {
+          if (e.identity && who < ids.length - 1) { who++; continue; }
+          const req = requiredFieldFromError(e.message);
+          if (!req) throw e;
+          const ref = await fieldRefFor(req, f);
+          if (ref && extra[ref] !== undefined) throw e;
+          const v = ref ? copyValue(f[ref]) : null;
+          if (v === null) throw new Error(`TFS requires "${req}", and the original requirement #${cr.origId} has no value for it to copy. Fill "${req}" on #${cr.origId} (or create the requirement manually).`);
+          extra[ref] = v; copied.push(req);
+          go.textContent = `⏳ Copying "${req}"…`;
+        }
       }
-      if (!d) throw lastErr;
+      if (!d) throw new Error("TFS kept rejecting the requirement — please create it manually.");
+      if (copied.length) cr.copiedFields = copied;
       cr.r.created = { id: d.id, title, project: a.project };
       cr.busy = false;
-      toast(`Created #${d.id} in ${leaf(a.path)}`);
+      toast(`Created #${d.id} in ${leaf(a.path)}${cr.copiedFields ? " (also copied: " + cr.copiedFields.join(", ") + ")" : ""}`);
       closeCreate();
       render();
     } catch (e) {
