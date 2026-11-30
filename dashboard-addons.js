@@ -901,8 +901,13 @@ function sortFpReq(fid, col) {
     return s.split(/[,;\/\n]+/).map(clean).filter(Boolean).map(t => ({ text: t, w: words(t) }));
   }
   const isAllTeams = tok => tok.w.length === 1 && tok.w[0] === "all";
-  function tokenMatches(tok, termW, partial) {
+  // exactKeys: every team name in the sheet (normalised). A filter entry that IS one of those
+  // names (e.g. a clicked chip) matches that team only — so "All Team" no longer also pulls in
+  // "All FOIA Team". Anything else typed keeps the broad word / partial matching.
+  function tokenMatches(tok, termW, partial, exactKeys) {
     if (!termW.length) return false;
+    const key = termW.join(" ");
+    if (exactKeys && exactKeys.has(key)) return tok.w.join(" ") === key;
     return termW.every(q => tok.w.some(w => partial ? w.includes(q) : w === q));
   }
   function terms() { return $("piatTeam").value.split(",").map(words).filter(w => w.length); }
@@ -954,6 +959,18 @@ function sortFpReq(fid, col) {
     .replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
   const leadId = s => { const m = (s || "").match(/^\s*(?:change\s*request|requirement|cr|req)?\s*[#:]?\s*(\d{5,})/i); return m ? m[1] : ""; };
 
+  // "Requested by" team = a team selected on the Area & Sprint page → the row is that team's own
+  // requirement, so no Affected Area copy is expected (normal row, no TFS tag / Create button).
+  function selectedTeamKeys() {
+    const list = (typeof selectedAreaPaths !== "undefined" && Array.isArray(selectedAreaPaths)) ? selectedAreaPaths : [];
+    return new Set(list.map(a => words(String(a.path || "").split("\\").pop()).join(" ")).filter(Boolean));
+  }
+  function isOwnTeam(r, keys) {
+    keys = keys || selectedTeamKeys();
+    if (!keys.size || !r.by) return false;
+    return r.by.split(/[,;\/\n]+/).some(part => { const k = words(part).join(" "); return k && keys.has(k); });
+  }
+
   function affectedAreaReqs() {
     const list = (typeof requirements !== "undefined" && Array.isArray(requirements)) ? requirements : [];
     return list.filter(r => r.isAffectedArea);   // same rule as the Requirements List "Affected Area" tab
@@ -987,11 +1004,12 @@ function sortFpReq(fid, col) {
       tfs.raw.push(title);
     });
     let hit = 0, miss = 0;
-    rows.forEach(r => { r.match = matchRow(r, tfs); r.match ? hit++ : miss++; });
+    const teamKeys = selectedTeamKeys(); let own = 0;
+    rows.forEach(r => { r.match = matchRow(r, tfs); if (isOwnTeam(r, teamKeys)) own++; else if (r.match) hit++; else miss++; });
     matchOn = true;
     matchInfo = { tfsCount: aa.length, hit, miss };
     $("piatMatchBar").hidden = false;
-    $("piatMatchSummary").innerHTML = `Compared with <b>${aa.length}</b> Affected Area requirement${aa.length === 1 ? "" : "s"} in the Requirements List: <b class="ok">${hit} matched</b>, <b class="miss">${miss} not matched</b> (highlighted in red).`;
+    $("piatMatchSummary").innerHTML = `Compared with <b>${aa.length}</b> Affected Area requirement${aa.length === 1 ? "" : "s"} in the Requirements List: <b class="ok">${hit} matched</b>, <b class="miss">${miss} not matched</b> (highlighted in red)${own ? `, <b>${own}</b> requested by your selected team (no Affected Area copy needed)` : ""}.`;
     $("piatMatchBtn").textContent = "🔁 Re-run match";
     render();
   }
@@ -1009,16 +1027,18 @@ function sortFpReq(fid, col) {
   function render() {
     syncChips();
     const t = terms(), partial = $("piatPartial").checked, incAll = $("piatIncAll").checked;
+    const exactKeys = new Set(); rows.forEach(r => r.tokens.forEach(tok => { if (tok.w.length) exactKeys.add(tok.w.join(" ")); }));
+    const teamKeys = selectedTeamKeys();
     const sec = $("piatSecSel").value, con = $("piatConSel").value, q = clean($("piatQ").value).toLowerCase();
     current = [];
     for (const r of rows) {
       if (sec !== "" && String(r.sec) !== sec) continue;
       if (con) { const c = r.consider.toLowerCase().replace(/[-_]/g, " "); if (con === "deliverable" ? c !== "deliverable" : !c.startsWith("non")) continue; }
       if (q && !r.req.toLowerCase().includes(q) && !r.feature.toLowerCase().includes(q)) continue;
-      if (matchOn && $("piatOnlyMissing").checked && r.match) continue;
+      if (matchOn && $("piatOnlyMissing").checked && (r.match || isOwnTeam(r, teamKeys))) continue;
       let hits = new Set(), viaAll = false;
       if (t.length) {
-        r.tokens.forEach((tok, i) => { if (t.some(tw => tokenMatches(tok, tw, partial))) hits.add(i); });
+        r.tokens.forEach((tok, i) => { if (t.some(tw => tokenMatches(tok, tw, partial, exactKeys))) hits.add(i); });
         if (!hits.size && incAll && r.tokens.some(isAllTeams)) viaAll = true;
         if (!hits.size && !viaAll) continue;
       }
@@ -1042,22 +1062,25 @@ function sortFpReq(fid, col) {
     else if (!current.length) { tb.innerHTML = '<tr><td colspan="9" class="piat-empty">No requirements affect this team. Check the spelling, try Partial word match, or pick a team from the list above.</td></tr>'; }
     const frag = document.createDocumentFragment();
     current.forEach(({ r, hits, viaAll }) => {
-      const tr = document.createElement("tr"); tr.className = "piat-data piat-s" + Math.min(r.sec, 2) + (matchOn && r.match === false ? " piat-nomatch" : "");
+      const own = isOwnTeam(r, teamKeys);
+      const missing = matchOn && r.match === false && !own;
+      const tr = document.createElement("tr"); tr.className = "piat-data piat-s" + Math.min(r.sec, 2) + (missing ? " piat-nomatch" : "") + (own ? " piat-own-row" : "");
       const affect = r.tokens.length
         ? r.tokens.map((tok, i) => hits.has(i) ? "<mark>" + esc(tok.text) + "</mark>" : esc(tok.text)).join(", ")
         : esc(r.affect);
       const c = r.consider.toLowerCase();
       const conCls = c.startsWith("non") ? "piat-nondeliv" : c === "deliverable" ? "piat-deliv" : "";
-      tr.innerHTML = `<td>${esc(r.iter)}</td><td class="piat-req">${esc(r.req)}${matchOn && r.match === false ? '<span class="piat-miss-badge" title="No matching title in the Requirements List (Affected Area)">Not in TFS</span>' : ""}</td>
+      tr.innerHTML = `<td>${esc(r.iter)}</td><td class="piat-req">${esc(r.req)}${missing ? '<span class="piat-miss-badge" title="No matching title in the Requirements List (Affected Area)">Not in TFS</span>' : ""}</td>
         <td>${esc(r.by)}</td><td class="${conCls}">${esc(r.consider)}</td>
         <td>${affect}${viaAll ? '<span class="piat-all-badge">All teams</span>' : ""}</td>
-        <td>${esc(r.category)}</td><td>${esc(r.contact)}</td><td>${esc(r.feature)}</td><td class="piat-title">${esc(pureTitle(r.req))}</td>`;
-      tr.tabIndex = 0; tr.title = "Show all columns"; tr.setAttribute("aria-expanded", "false");
+        <td class="piat-tfs${own ? " piat-own" : ""}"${own ? ' title="Requested by your selected team — no Affected Area copy needed"' : ""}>${own ? "" : tfsCellHtml(r)}</td>
+        <td>${esc(r.category)}</td><td>${esc(r.feature)}</td><td class="piat-title">${esc(pureTitle(r.req))}</td>`;
+      tr.tabIndex = 0; tr.title = own ? "Requested by your selected team — click to show all columns" : "Show all columns"; tr.setAttribute("aria-expanded", "false");
       const toggle = () => {
         const nx = tr.nextElementSibling;
         if (nx && nx.classList.contains("piat-detail")) { nx.remove(); tr.setAttribute("aria-expanded", "false"); return; }
         const d = document.createElement("tr"); d.className = "piat-detail";
-        d.innerHTML = '<td colspan="9"><dl class="piat-kv">' + r.all.filter(([, v]) => v).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("") + "</dl></td>";
+        d.innerHTML = '<td colspan="9"><dl class="piat-kv">' + r.all.filter(([k, v]) => v && keyFor(k) !== "contact").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("") + "</dl></td>";
         tr.after(d); tr.setAttribute("aria-expanded", "true");
       };
       tr.addEventListener("click", toggle);
@@ -1073,16 +1096,318 @@ function sortFpReq(fid, col) {
   function toast(msg) { const t = $("piatToast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 1800); }
   function copyResults() {
     if (!current.length) { toast("Nothing to copy yet"); return; }
-    const hs = []; current.forEach(({ r }) => r.all.forEach(([k]) => { if (!hs.includes(k)) hs.push(k); }));
+    const hs = []; current.forEach(({ r }) => r.all.forEach(([k]) => { if (!hs.includes(k) && keyFor(k) !== "contact") hs.push(k); }));
+    const ownKeys = selectedTeamKeys();
+    const tfsText = r => isOwnTeam(r, ownKeys) ? "" : r.created ? `#${r.created.id} ${r.created.title} (created)` : ((tfsMatches(r) || []).map(x => `#${x.id} ${x.title}`).join(" | "));
     const cellOut = v => /[\t\n"]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
-    const lines = [[...hs, "Title", ...(matchOn ? ["In Requirements List (Affected Area)"] : [])].join("\t")];
-    current.forEach(({ r }) => { const m = new Map(r.all); lines.push([...hs.map(h => m.get(h) || ""), pureTitle(r.req), ...(matchOn ? [r.match ? "Yes" : "No"] : [])].map(cellOut).join("\t")); });
+    const lines = [[...hs, "Title", "TFS Requirement (selected area)", ...(matchOn ? ["In Requirements List (Affected Area)"] : [])].join("\t")];
+    current.forEach(({ r }) => { const m = new Map(r.all); lines.push([...hs.map(h => m.get(h) || ""), pureTitle(r.req), tfsText(r), ...(matchOn ? [isOwnTeam(r, ownKeys) ? "Requested by selected team" : r.match ? "Yes" : "No"] : [])].map(cellOut).join("\t")); });
     const text = lines.join("\n");
     const fallback = () => { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
       try { document.execCommand("copy"); toast("Copied " + current.length + " rows. Paste into Excel."); } catch (e) { toast("Copy was blocked by the browser"); } ta.remove(); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast("Copied " + current.length + " rows. Paste into Excel."), fallback);
     else fallback();
   }
+
+  // ════════ TFS Requirement (selected area) column + Create Requirement ════════
+  // Finds the Affected Area requirement already planned in TFS for the selected area (from the
+  // Requirements List data). When there is none, offers to create it by copying the original
+  // requirement named in the sheet (its user story, tags and parent Feature).
+  let tfsIdx = null, tfsIdxRef = null, tfsIdxLen = -1;
+  const reqsLoaded = () => typeof requirements !== "undefined" && Array.isArray(requirements) && requirements.length > 0;
+  function tfsIndex() {
+    if (!reqsLoaded()) return null;
+    if (tfsIdx && tfsIdxRef === requirements && tfsIdxLen === requirements.length) return tfsIdx;
+    const items = affectedAreaReqs().map(q => {
+      const title = (q.fields && q.fields["System.Title"]) || "";
+      return { q, id: String(q.id), title, n: normTitle(title) };
+    });
+    tfsIdx = items; tfsIdxRef = requirements; tfsIdxLen = requirements.length;
+    return tfsIdx;
+  }
+  // same rules as "Match with Requirements List", but returns the matching TFS items
+  function tfsMatches(r) {
+    const idx = tfsIndex(); if (!idx) return null;
+    const t = normTitle(pureTitle(r.req) || r.req), id = leadId(r.req);
+    const out = [];
+    idx.forEach(x => {
+      let hit = (id && x.id === id) || (t && x.n === t);
+      if (!hit && t.length >= 12 && x.n) hit = x.n.includes(t) || (x.n.length >= 12 && t.includes(x.n));
+      if (!hit && id && x.title.includes(id)) hit = true;
+      if (hit) out.push(x);
+    });
+    return out;
+  }
+  const wiUrl = (proj, id) => `${tfsUrl}/${encodeURIComponent(proj || project)}/_workitems/edit/${id}`;
+
+  function tfsCellHtml(r) {
+    if (r.created) {
+      return `<a class="wi-link" href="${esc(wiUrl(r.created.project, r.created.id))}" target="_blank" rel="noopener">#${r.created.id}</a> <span class="piat-tfs-new">✓ Created</span><div class="piat-tfs-t">${esc(r.created.title)}</div>`;
+    }
+    const m = tfsMatches(r);
+    if (m === null) return `<span class="piat-tfs-wait" title="Load the Sprint Planning data (Requirements List) to check TFS">Load sprint data</span>`;
+    if (m.length) {
+      return m.map(x => `<div><a class="wi-link" href="${esc(wiUrl(x.q.fields && x.q.fields["System.TeamProject"], x.id))}" target="_blank" rel="noopener">#${esc(x.id)}</a>` +
+        ` <span class="piat-tfs-st">${esc((x.q.fields && x.q.fields["System.State"]) || "")}</span><div class="piat-tfs-t">${esc(x.title)}</div></div>`).join("");
+    }
+    if (!leadId(r.req)) return `<span class="piat-tfs-wait" title="The sheet has no requirement ID for this row, so there is nothing to copy">No ID in sheet</span>`;
+    return `<button type="button" class="piat-create-btn" data-row="${rows.indexOf(r)}" title="Create the Affected Area requirement in TFS">➕ Create Requirement</button>`;
+  }
+
+  // ---------- helpers for the create dialog ----------
+  const rawFetch = (u, o) => (window._secRawFetch || fetch)(u, o);
+  const cleanReqTitle = t => String(t || "")
+    .replace(/\b(affect(?:ed)?\s+others?|affected\s+areas?)\b\s*[:\-–—|]*\s*/gi, "")
+    .replace(/(\s[-–—:|])(\s*[-–—:|])+/g, "$1")
+    .replace(/^\s*[-–—:|]+\s*/, "").replace(/\s*[-–—:|]+\s*$/, "")
+    .replace(/\s{2,}/g, " ").trim();
+  const isAffectOthersTag = t => /^affect(ed)?\s*others?$/i.test(t.trim());
+  function newTags(raw) {
+    const list = String(raw || "").split(";").map(x => x.trim()).filter(Boolean).filter(x => !isAffectOthersTag(x));
+    if (!list.some(x => /^affected\s*area$/i.test(x))) list.push("Affected Area");
+    return list;
+  }
+  const leaf = p => String(p || "").split("\\").pop();
+  function currentIterationFor(proj) {
+    const now = new Date();
+    const list = (typeof iterations !== "undefined" && Array.isArray(iterations)) ? iterations : [];
+    const hit = list.filter(i => (!proj || !i.project || i.project === proj) && i.attributes && i.attributes.startDate && i.attributes.finishDate)
+      .find(i => { const sd = new Date(i.attributes.startDate), fd = new Date(i.attributes.finishDate); fd.setHours(23, 59, 59, 999); return now >= sd && now <= fd; });
+    return hit ? hit.path : "";
+  }
+  async function tfsJson(url, opts) {
+    const res = await rawFetch(url, Object.assign({ headers: config.headers }, opts || {}));
+    const txt = await res.text();
+    let d = null; try { d = txt ? JSON.parse(txt) : null; } catch (e) {}
+    if (!res.ok) throw new Error((d && d.message) || `${res.status} ${res.statusText}`);
+    return d;
+  }
+  // The logged-in user, in a form TFS accepts for "Assigned To". connectionData often gives only the
+  // bare account ("ranama"), so prefer the exact identity TFS itself stores on loaded work items
+  // ("Mayur Rana <CORP\\ranama>"); then fall back to the display name and the account name.
+  async function currentUserIdentity() {
+    const d = await tfsJson(`${tfsUrl}/_apis/connectionData`);
+    const u = (d && d.authenticatedUser) || {};
+    const name = u.providerDisplayName || u.customDisplayName || "";
+    const acct = String((u.properties && u.properties.Account && u.properties.Account.$value) || "").trim();
+    const candidates = [];
+    const known = knownIdentity(acct, name);
+    if (known) candidates.push(known);
+    if (name) candidates.push(name);
+    if (acct && acct !== name) candidates.push(acct);
+    return { name, candidates: [...new Set(candidates)] };
+  }
+  function knownIdentity(acct, name) {
+    const a = acct.toLowerCase();
+    const n = name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const pools = [typeof requirements !== "undefined" ? requirements : [], typeof tasks !== "undefined" ? tasks : [], typeof bugs !== "undefined" ? bugs : []];
+    const idFields = ["System.AssignedTo", "System.CreatedBy", "System.ChangedBy"];
+    let byName = null;
+    for (const pool of pools) {
+      if (!Array.isArray(pool)) continue;
+      for (const wi of pool) {
+        for (const k of idFields) {
+          const v = wi && wi.fields && wi.fields[k];
+          if (!v || typeof v !== "object" || !v.uniqueName) continue;
+          const un = String(v.uniqueName), unl = un.toLowerCase();
+          const dn = String(v.displayName || name);
+          if (a && (unl === a || unl.endsWith("\\" + a) || unl.startsWith(a + "@"))) return `${name || dn} <${un}>`;
+          if (!byName && n && dn.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() === n) byName = `${name || dn} <${un}>`;
+        }
+      }
+    }
+    return byName;
+  }
+  async function findExisting(proj, areaPath, title) {
+    const words = title.length > 120 ? title.slice(0, 120) : title;
+    const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AreaPath] UNDER '${areaPath.replace(/'/g, "''")}' ` +
+      `AND [System.WorkItemType] IN ('Requirement','Change Request') AND [System.Title] CONTAINS '${words.replace(/'/g, "''")}' AND [System.State] <> 'Removed'`;
+    const d = await tfsJson(`${tfsUrl}/${encodeURIComponent(proj)}/_apis/wit/wiql?api-version=5.0`, { method: "POST", body: JSON.stringify({ query: q }) });
+    const ids = ((d && d.workItems) || []).map(w => w.id).slice(0, 10);
+    if (!ids.length) return [];
+    const b = await tfsJson(`${tfsUrl}/_apis/wit/workitems?ids=${ids.join(",")}&fields=System.Id,System.Title,System.State,System.IterationPath,System.TeamProject&api-version=5.0`);
+    return (b && b.value) || [];
+  }
+
+  // ---------- dialog ----------
+  let cr = null;   // state of the open dialog
+  function crModal() {
+    let m = $("piatCrModal"); if (m) return m;
+    m = document.createElement("div"); m.id = "piatCrModal";
+    m.setAttribute("role", "dialog"); m.setAttribute("aria-modal", "true"); m.setAttribute("aria-labelledby", "piatCrTitle");
+    m.innerHTML = `<div class="pcr-box"><div class="pcr-head"><div><h3 id="piatCrTitle">➕ Create Affected Area Requirement</h3><p id="piatCrSub"></p></div>
+      <button type="button" class="pcr-x" aria-label="Close">✕</button></div><div class="pcr-body" id="piatCrBody"></div><div class="pcr-foot" id="piatCrFoot"></div></div>`;
+    m.addEventListener("click", e => { if (e.target === m && !(cr && cr.busy)) closeCreate(); });
+    m.querySelector(".pcr-x").addEventListener("click", () => { if (!(cr && cr.busy)) closeCreate(); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && m.classList.contains("open") && !(cr && cr.busy)) closeCreate(); });
+    document.body.appendChild(m);
+    return m;
+  }
+  function closeCreate() {
+    const m = $("piatCrModal"); if (m) m.classList.remove("open");
+    const back = cr && cr.opener; cr = null;
+    if (back && back.isConnected) back.focus();
+  }
+  const crSet = (id, html) => { const e = $(id); if (e) e.innerHTML = html; };
+
+  async function openCreate(rowIdx, opener) {
+    const r = rows[rowIdx]; if (!r) return;
+    const origId = leadId(r.req);
+    if (!origId) return;
+    if (typeof config === "undefined" || !config.headers || !tfsUrl) { toast("Connect to TFS first"); return; }
+    const areas = (typeof selectedAreaPaths !== "undefined" && Array.isArray(selectedAreaPaths)) ? selectedAreaPaths : [];
+    if (!areas.length) { toast("Select an area on the Area & Sprint page first"); return; }
+    const m = crModal(); m.classList.add("open");
+    cr = { r, origId, opener, busy: false };
+    crSet("piatCrSub", `From sheet row: ${esc(r.req)}`);
+    crSet("piatCrBody", `<div class="pcr-msg">⏳ Reading requirement #${esc(origId)} from TFS…</div>`);
+    crSet("piatCrFoot", `<button type="button" class="pcr-btn sec" data-act="cancel">Cancel</button>`);
+    m.querySelector('[data-act="cancel"]').addEventListener("click", closeCreate);
+    try {
+      const [orig, me] = await Promise.all([
+        tfsJson(`${tfsUrl}/_apis/wit/workitems/${encodeURIComponent(origId)}?$expand=relations&api-version=5.0`),
+        currentUserIdentity()
+      ]);
+      if (!cr || cr.origId !== origId) return;
+      const f = orig.fields || {};
+      const parentRel = (orig.relations || []).find(x => x.rel === "System.LinkTypes.Hierarchy-Reverse");
+      let parent = null;
+      if (parentRel) {
+        const pid = parentRel.url.split("/").pop();
+        try { const p = await tfsJson(`${tfsUrl}/_apis/wit/workitems/${encodeURIComponent(pid)}?fields=System.Title,System.WorkItemType,System.TeamProject&api-version=5.0`);
+              parent = { id: pid, url: parentRel.url, title: (p.fields || {})["System.Title"] || "", type: (p.fields || {})["System.WorkItemType"] || "" }; }
+        catch (e) { parent = { id: pid, url: parentRel.url, title: "", type: "" }; }
+      }
+      Object.assign(cr, { orig, f, parent, me, type: f["System.WorkItemType"] || "Requirement", tags: newTags(f["System.Tags"]) });
+      renderCreateForm();
+    } catch (e) {
+      crSet("piatCrBody", `<div class="pcr-msg pcr-err">❌ Could not read requirement #${esc(origId)}: ${esc(e.message)}</div>`);
+    }
+  }
+
+  function renderCreateForm() {
+    const areas = selectedAreaPaths;
+    const a0 = areas[0];
+    const iterOpts = (proj) => {
+      const cur = currentIterationFor(proj);
+      const sel = (typeof selectedIterationPaths !== "undefined" ? selectedIterationPaths : []).filter(p => !proj || p.project === proj).map(p => p.path);
+      const all = [...new Set([cur, ...sel].filter(Boolean))];
+      return { all, def: cur || all[0] || "" };
+    };
+    const io = iterOpts(a0.project);
+    const f = cr.f;
+    crSet("piatCrBody", `
+      <div class="pcr-grid">
+        <label class="pcr-wide">Title<input type="text" id="pcrTitle" value="${esc(cleanReqTitle(f["System.Title"]))}"></label>
+        <label>Area Path<select id="pcrArea">${areas.map((a, i) => `<option value="${i}">${esc(a.path)}</option>`).join("")}</select></label>
+        <label>Iteration Path<select id="pcrIter">${io.all.map(p => `<option value="${esc(p)}"${p === io.def ? " selected" : ""}>${esc(p)}${p === currentIterationFor(a0.project) ? " (current)" : ""}</option>`).join("") || '<option value="">No sprint found — select one on the Area & Sprint page</option>'}</select></label>
+      </div>
+      <dl class="pcr-kv">
+        <dt>Type</dt><dd>${esc(cr.type)}</dd>
+        <dt>Parent Feature</dt><dd>${cr.parent ? `#${esc(cr.parent.id)} ${esc(cr.parent.title)}` : '<span class="pcr-warn">The original has no parent Feature — the new requirement will have none</span>'}</dd>
+        <dt>Assigned To</dt><dd>${esc(cr.me.name || "(you)")}${cr.me.candidates[0] && cr.me.candidates[0] !== cr.me.name ? ` <span class="pcr-dim">(${esc(cr.me.candidates[0])})</span>` : ""}</dd>
+        <dt>Tags</dt><dd>${cr.tags.map(t => `<span class="pcr-tag">${esc(t)}</span>`).join(" ")}</dd>
+        <dt>Copied from</dt><dd>#${esc(cr.origId)} ${esc(f["System.Title"] || "")} — description${f["Microsoft.VSTS.Common.AcceptanceCriteria"] ? ", acceptance criteria" : ""} and tags</dd>
+      </dl>
+      <div id="pcrDup" class="pcr-msg">🔎 Checking the selected area for an existing requirement…</div>`);
+    crSet("piatCrFoot", `<button type="button" class="pcr-btn sec" data-act="cancel">Cancel</button><button type="button" class="pcr-btn pri" id="pcrGo" disabled>Create Requirement</button>`);
+    const m = $("piatCrModal");
+    m.querySelector('[data-act="cancel"]').addEventListener("click", closeCreate);
+    $("pcrGo").addEventListener("click", doCreate);
+    $("pcrArea").addEventListener("change", () => {
+      const a = selectedAreaPaths[+$("pcrArea").value]; const o = iterOpts(a.project); const cur = currentIterationFor(a.project);
+      $("pcrIter").innerHTML = o.all.map(p => `<option value="${esc(p)}"${p === o.def ? " selected" : ""}>${esc(p)}${p === cur ? " (current)" : ""}</option>`).join("") || '<option value="">No sprint found</option>';
+      checkDup();
+    });
+    $("pcrTitle").addEventListener("change", checkDup);
+    $("pcrTitle").focus();
+    checkDup();
+  }
+
+  async function checkDup() {
+    if (!cr) return;
+    const a = selectedAreaPaths[+$("pcrArea").value], title = $("pcrTitle").value.trim(), go = $("pcrGo");
+    if (!title) { crSet("pcrDup", '<span class="pcr-err">Enter a title.</span>'); go.disabled = true; return; }
+    const token = (cr.dupToken = (cr.dupToken || 0) + 1);
+    crSet("pcrDup", "🔎 Checking the selected area for an existing requirement…"); go.disabled = true;
+    try {
+      const found = await findExisting(a.project, a.path, title);
+      if (!cr || token !== cr.dupToken) return;
+      if (found.length) {
+        crSet("pcrDup", `<span class="pcr-warn">⚠️ Already in TFS for this area (any sprint):</span><ul>` + found.map(w => `<li><a class="wi-link" href="${esc(wiUrl(w.fields["System.TeamProject"], w.id))}" target="_blank" rel="noopener">#${w.id}</a> ${esc(w.fields["System.Title"])} · ${esc(w.fields["System.State"])} · ${esc(leaf(w.fields["System.IterationPath"]))}</li>`).join("") + `</ul>`);
+        go.textContent = "Create anyway";
+      } else {
+        crSet("pcrDup", '<span class="pcr-ok">✓ No existing requirement with this title in the selected area.</span>');
+        go.textContent = "Create Requirement";
+      }
+    } catch (e) {
+      if (!cr || token !== cr.dupToken) return;
+      crSet("pcrDup", `<span class="pcr-warn">Could not check for duplicates (${esc(e.message)}). You can still create it.</span>`);
+    }
+    go.disabled = false;
+  }
+
+  async function doCreate() {
+    if (!cr || cr.busy) return;
+    const a = selectedAreaPaths[+$("pcrArea").value];
+    const iter = $("pcrIter").value, title = $("pcrTitle").value.trim();
+    if (!title) { $("pcrTitle").focus(); return; }
+    if (!iter) { crSet("pcrDup", '<span class="pcr-err">Choose an iteration (select a sprint on the Area & Sprint page).</span>'); return; }
+    const f = cr.f, go = $("pcrGo");
+    const baseOps = [
+      { op: "add", path: "/fields/System.Title", value: title },
+      { op: "add", path: "/fields/System.AreaPath", value: a.path },
+      { op: "add", path: "/fields/System.IterationPath", value: iter },
+      { op: "add", path: "/fields/System.Tags", value: cr.tags.join("; ") }
+    ];
+    ["System.Description", "Microsoft.VSTS.Common.AcceptanceCriteria", "Microsoft.VSTS.Common.Priority", "Microsoft.VSTS.Common.ValueArea"]
+      .forEach(k => { if (f[k] !== undefined && f[k] !== null && f[k] !== "") baseOps.push({ op: "add", path: "/fields/" + k, value: f[k] }); });
+    if (cr.parent) baseOps.push({ op: "add", path: "/relations/-", value: { rel: "System.LinkTypes.Hierarchy-Reverse", url: cr.parent.url } });
+    cr.busy = true; go.disabled = true; go.textContent = "⏳ Creating…";
+    const post = async ops => {
+      const res = await rawFetch(`${tfsUrl}/${encodeURIComponent(a.project)}/_apis/wit/workitems/$${encodeURIComponent(cr.type)}?api-version=5.0`, {
+        method: "POST", headers: Object.assign({}, config.headers, { "Content-Type": "application/json-patch+json" }), body: JSON.stringify(ops)
+      });
+      if (typeof apiCallCount !== "undefined") { apiCallCount++; const c = $("apiCallCount"); if (c) c.textContent = apiCallCount; }
+      const txt = await res.text(); let d = null; try { d = JSON.parse(txt); } catch (e) {}
+      if (!res.ok) { const err = new Error((d && d.message) || `${res.status} ${res.statusText}`); err.identity = /identity/i.test(err.message) && /assigned\s*to/i.test(err.message); throw err; }
+      return d;
+    };
+    try {
+      // Assigned To: try each identity form until TFS accepts one
+      const ids = cr.me.candidates.length ? cr.me.candidates : [null];
+      let d = null, lastErr = null;
+      for (const who of ids) {
+        const ops = who ? baseOps.concat([{ op: "add", path: "/fields/System.AssignedTo", value: who }]) : baseOps;
+        try { d = await post(ops); cr.assigned = who; break; }
+        catch (e) { lastErr = e; if (!e.identity) throw e; }
+      }
+      if (!d) throw lastErr;
+      cr.r.created = { id: d.id, title, project: a.project };
+      cr.busy = false;
+      toast(`Created #${d.id} in ${leaf(a.path)}`);
+      closeCreate();
+      render();
+    } catch (e) {
+      cr.busy = false; go.disabled = false; go.textContent = "Try again";
+      crSet("pcrDup", `<span class="pcr-err">❌ TFS did not create the requirement: ${esc(e.message)}</span>`);
+    }
+  }
+
+  // Create buttons live inside clickable rows: handle them without expanding the row
+  $("piatTbody").addEventListener("click", e => {
+    const b = e.target.closest && e.target.closest(".piat-create-btn");
+    if (!b) return;
+    e.stopPropagation();
+    openCreate(+b.dataset.row, b);
+  }, true);
+
+  // Refresh the column when the Requirements List data changes (new sprint/area loaded)
+  setInterval(() => {
+    if ($("piatContent").hidden || !rows.length) return;
+    const ref = typeof requirements !== "undefined" ? requirements : null;
+    if (ref !== tfsIdxRef || (ref && ref.length !== tfsIdxLen)) render();
+  }, 3000);
 
   // Show / Hide, like the Requirements List block above it
   $("piatToggleBtn").addEventListener("click", () => {
